@@ -1,5 +1,5 @@
 // Set this to the deployed Google Apps Script Web App URL ending in /exec.
-const API_URL = "https://script.google.com/macros/s/AKfycbzB2kmrKhUSkVfanum62V450SX8Zl4XOgK0A2QxYfYdPbxaw4PGRQkEjJ-Jxw5hpjA1/exec";
+const API_URL = "https://script.google.com/macros/s/AKfycbxh_L8nSY_7FcGTAovhlPvDKZgA2J1gCFJ1oJgKr1GJwXNNqQnmbR1h2gLQvGeZpYEb/exec";
 const EVENT_ISO = "2027-01-03T05:30:00+05:30";
 const REG_OPEN = new Date("2026-11-28T00:00:00+05:30");
 const REG_CLOSE = new Date("2026-12-27T23:59:59+05:30");
