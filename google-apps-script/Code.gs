@@ -29,7 +29,7 @@ const CATEGORY_HEADERS = ["S.No","Registration Number","Name","BIB Number","Phon
 const TAB_NAMES = [CFG.MASTER,"UNDER-14 BOYS 3 KM","UNDER-14 GIRLS 3 KM","OPEN MALE 5 KM","OPEN FEMALE 5 KM","T-SHIRT SIZE REPORT","PAYMENT REPORT"];
 
 function doGet() {
-  return json_({ok:true,service:"Fire Eagles Marathon API",version:"2.1"});
+  return json_({ok:true,service:"Fire Eagles Marathon API",version:"2.2"});
 }
 function doPost(e) {
   try {
@@ -68,6 +68,7 @@ function setupWorkbook() {
   const m = ss.getSheetByName(CFG.MASTER);
   m.clear(); m.getRange(1,1,1,CFG.HEADERS.length).setValues([CFG.HEADERS]); styleHeader_(m,CFG.HEADERS.length); m.setFrozenRows(1);
   m.getRange("S:S").setNumberFormat("@"); // UTR as plain text so leading zeros are kept
+  applyStatusDropdown();
   Object.keys(CFG.CATEGORIES).forEach(k => {
     const sh=ss.getSheetByName(CFG.CATEGORIES[k].sheet); sh.clear();
     sh.getRange(1,1,1,CATEGORY_HEADERS.length).setValues([CATEGORY_HEADERS]); styleHeader_(sh,CATEGORY_HEADERS.length); sh.setFrozenRows(1);
@@ -236,9 +237,10 @@ function sendConfirmation_(p,v,reg,fileUrl,utr,groupSize) {
     "Emergency Contact Number: "+p.emergencyPhone,
     "Registration Fee: ₹"+CFG.FEE+(groupSize>1?" (this payment covers "+groupSize+" participants, total ₹"+(CFG.FEE*groupSize)+")":""),
     "UTR / Transaction ID: "+utr,
-    "Payment Screenshot: "+fileUrl,"Declaration 1: Confirmed","Declaration 2: Confirmed",
+    "Payment Screenshot: "+fileUrl,
     "Payment Verification Status: PENDING VERIFICATION",
-    "BIB: Collect after payment verification by showing this confirmation and payment proof to organisers.",
+    "BIB எண் பெற: போட்டி நாளன்று பணம் செலுத்திய screenshot-ஐக் காட்டி BIB Number வாங்கிக் கொள்ளவும்.",
+    "உங்கள் கட்டணம் சரிபார்க்கப்பட்ட பின்னரே BIB வழங்கப்படும்.",
     "WhatsApp Group: "+CFG.WHATSAPP,"Event: "+CFG.EVENT_LABEL,"Venue: "+CFG.VENUE
   ].join("\n");
   MailApp.sendEmail({to:p.email,subject:subject,body:body,name:"FIRE EAGLES TAEKWONDO CLUB"});
@@ -276,26 +278,132 @@ function adminList_() {
   const statuses=regs.map(x=>String(x.paymentStatus).toUpperCase());
   return {registrations:regs.reverse(),stats:{total:regs.length,verified:statuses.filter(x=>x==="VERIFIED").length,pending:statuses.filter(x=>x==="PENDING").length,rejected:statuses.filter(x=>x==="REJECTED").length}};
 }
-// Applies a status to one row. Caller must hold the script lock.
+// ---------- payment status, BIB numbers and category tabs ----------
+var STATUS_LIST=["PENDING","VERIFIED","REJECTED"];
+// Adds the clickable Verified / Pending / Rejected dropdown (with colours) to the "Verified" column. Safe to run any time.
+function applyStatusDropdown() {
+  const m=ss_().getSheetByName(CFG.MASTER);
+  if(m.getMaxRows()<3000) m.insertRowsAfter(m.getMaxRows(),3000-m.getMaxRows());
+  const rng=m.getRange(2,24,m.getMaxRows()-1,1);
+  rng.setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList(STATUS_LIST,true).setAllowInvalid(false).setHelpText("Choose PENDING, VERIFIED or REJECTED").build());
+  const colours={VERIFIED:["#d9f2e0","#146c2e"],PENDING:["#fff1d6","#8a5a00"],REJECTED:["#fde0dd","#a31b12"]};
+  m.setConditionalFormatRules(STATUS_LIST.map(k=>SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo(k).setBackground(colours[k][0]).setFontColor(colours[k][1]).setRanges([rng]).build()));
+}
+// Run ONCE from the editor: adds the dropdown and the trigger that assigns BIBs when you pick VERIFIED in the sheet.
+function installTools() {
+  ScriptApp.getProjectTriggers().forEach(t=>{ if(t.getHandlerFunction()==="onStatusEdit") ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger("onStatusEdit").forSpreadsheet(ss_()).onEdit().create();
+  applyStatusDropdown();
+  fixBibsAndCategories();
+  Logger.log("Done: dropdown added, BIB trigger installed, existing BIBs and category tabs repaired.");
+}
+function onOpen() {
+  try { SpreadsheetApp.getUi().createMenu("FIRE EAGLES").addItem("Assign missing BIBs & refresh category tabs","fixBibsAndCategories").addItem("Refresh Verified dropdown","applyStatusDropdown").addToUi(); } catch(e) {}
+}
+// Fills the Category cell from gender + age if it is empty/wrong, so BIBs can always be calculated.
+function ensureCategory_(sh,row) {
+  let category=String(sh.getRange(row,12).getValue()).trim();
+  if(CFG.CATEGORIES[category]) return category;
+  const gender=String(sh.getRange(row,8).getValue()).trim();
+  let age=Number(sh.getRange(row,10).getValue());
+  if(!(age>=5)) { const d=sh.getRange(row,9).getValue(); if(d instanceof Date) age=ageOn_(Utilities.formatDate(d,Session.getScriptTimeZone(),"yyyy-MM-dd")); }
+  category=categoryFor_(gender,age);
+  if(!CFG.CATEGORIES[category]) throw new Error("Row "+row+": category could not be worked out (check Gender and Age).");
+  sh.getRange(row,12).setValue(category);
+  return category;
+}
+// Next BIB for a category = highest BIB already given in the MASTER sheet for that category + 1 (BIBs are never reused).
+function nextBib_(sh,categoryName,cat) {
+  const last=sh.getLastRow(); let max=cat.start-1;
+  if(last>=2) sh.getRange(2,1,last-1,24).getValues().forEach(r=>{
+    if(String(r[11]).trim()!==categoryName) return;
+    const m=new RegExp("^"+cat.prefix+"(\\d+)$").exec(String(r[21]).trim()); if(m) max=Math.max(max,Number(m[1]));
+  });
+  return cat.prefix+String(max+1);
+}
+// Gives the row a BIB (keeps the existing one if it already has it). Caller must hold the script lock.
+function assignBib_(sh,row) {
+  const existing=String(sh.getRange(row,22).getValue()).trim();
+  if(existing) return existing;
+  const categoryName=ensureCategory_(sh,row), bib=nextBib_(sh,categoryName,CFG.CATEGORIES[categoryName]);
+  sh.getRange(row,22).setValue(bib);
+  SpreadsheetApp.flush();
+  return bib;
+}
+// Rebuilds the four category tabs from MASTER: only VERIFIED people, in BIB order.
+function syncCategorySheets_() {
+  const ss=ss_(), master=ss.getSheetByName(CFG.MASTER), last=master.getLastRow();
+  const data=last>=2?master.getRange(2,1,last-1,24).getValues():[];
+  Object.keys(CFG.CATEGORIES).forEach(name=>{
+    const cat=CFG.CATEGORIES[name], sh=ss.getSheetByName(cat.sheet);
+    const rows=data.filter(r=>String(r[11]).trim()===name && String(r[23]).trim().toUpperCase()==="VERIFIED" && String(r[21]).trim())
+      .sort((a,b)=>Number(String(a[21]).replace(/\D/g,""))-Number(String(b[21]).replace(/\D/g,"")))
+      .map((r,i)=>[i+1,r[0],r[2],String(r[21]).trim(),r[3],r[6]]);
+    if(sh.getLastRow()>=2) sh.getRange(2,1,sh.getLastRow()-1,CATEGORY_HEADERS.length).clearContent();
+    if(rows.length) sh.getRange(2,1,rows.length,CATEGORY_HEADERS.length).setValues(rows);
+  });
+  SpreadsheetApp.flush();
+}
+// Menu: repairs existing data (gives BIBs to VERIFIED rows that have none, fixes categories, rebuilds the tabs).
+function fixBibsAndCategories() {
+  const lock=LockService.getScriptLock(); lock.waitLock(30000);
+  let given=0;
+  try {
+    const sh=ss_().getSheetByName(CFG.MASTER), last=sh.getLastRow();
+    for(let row=2;row<=last;row++) {
+      if(!String(sh.getRange(row,1).getValue()).trim()) continue;
+      try { ensureCategory_(sh,row); } catch(e) { console.error(e); continue; }
+      if(String(sh.getRange(row,24).getValue()).trim().toUpperCase()==="VERIFIED" && !String(sh.getRange(row,22).getValue()).trim()) { assignBib_(sh,row); given++; }
+    }
+    syncCategorySheets_();
+  } finally { lock.releaseLock(); }
+  try { SpreadsheetApp.getActive().toast("BIBs given: "+given+". Category tabs refreshed.","FIRE EAGLES",6); } catch(e) {}
+}
+// Installed trigger: runs when someone changes the Verified column by hand in the sheet.
+function onStatusEdit(e) {
+  if(!e || !e.range) return;
+  const sh=e.range.getSheet();
+  if(sh.getName()!==CFG.MASTER) return;
+  const c1=e.range.getColumn(), c2=c1+e.range.getNumColumns()-1;
+  if(c1>24 || c2<24) return;
+  const r1=Math.max(2,e.range.getRow()), r2=e.range.getRow()+e.range.getNumRows()-1;
+  if(r2<r1) return;
+  const lock=LockService.getScriptLock();
+  try { lock.waitLock(30000); } catch(busy) { return; }
+  const notify=[];
+  try {
+    for(let row=r1;row<=r2;row++) {
+      if(!String(sh.getRange(row,1).getValue()).trim()) continue;
+      const status=String(sh.getRange(row,24).getValue()).trim().toUpperCase();
+      const changed=(e.oldValue===undefined) || String(e.oldValue).trim().toUpperCase()!==status;
+      if(status==="VERIFIED") {
+        const had=String(sh.getRange(row,22).getValue()).trim();
+        try { assignBib_(sh,row); } catch(err) { console.error(err); try{SpreadsheetApp.getActive().toast(String(err.message),"FIRE EAGLES",8);}catch(x){} continue; }
+        if(!had || changed) notify.push([row,"VERIFIED"]);
+      } else if(status==="REJECTED" && changed) notify.push([row,"REJECTED"]);
+    }
+    syncCategorySheets_();
+  } finally { lock.releaseLock(); }
+  notify.forEach(n=>notifyStatus_(sh,n[0],n[1]));
+}
+// Applies a status to one row from the admin page. Caller must hold the script lock.
 function applyStatus_(ss,sh,row,status) {
   const current=String(sh.getRange(row,24).getValue()).toUpperCase();
   if(current==="VERIFIED" && status!=="VERIFIED") throw new Error("A verified payment cannot be changed from this screen. Contact the system owner for correction.");
   if(current==="REJECTED" && status==="VERIFIED") throw new Error("Rejected payment requires organiser review outside this workflow.");
   if(current!=="PENDING") throw new Error("Only pending registrations can be updated.");
-  if(status==="VERIFIED") {
-    const category=sh.getRange(row,12).getValue(), cat=CFG.CATEGORIES[category];
-    if(!cat) throw new Error("Unknown category; BIB cannot be assigned.");
-    const bib=nextBib_(ss.getSheetByName(cat.sheet),cat);
-    sh.getRange(row,22).setValue(bib);
-    appendCategory_(ss.getSheetByName(cat.sheet),sh,row,bib);
-  }
+  if(status==="VERIFIED") assignBib_(sh,row);
   sh.getRange(row,24).setValue(status);
   SpreadsheetApp.flush();
 }
+// Status e-mail. The BIB number is intentionally NOT sent by e-mail.
 function notifyStatus_(sh,row,status) {
   try {
     const reg=sh.getRange(row,1).getValue(), email=sh.getRange(row,13).getValue(), name=sh.getRange(row,3).getValue();
-    MailApp.sendEmail({to:email,subject:"FIRE EAGLES MARATHON – Payment "+status,body:"Hello "+name+",\n\nYour registration "+reg+" payment status has been updated to "+status+".\n"+(status==="VERIFIED"?"Your BIB number is "+sh.getRange(row,22).getValue()+".":"Please contact the event organisers with your registration number.")+"\n\nFIRE EAGLES TAEKWONDO CLUB"});
+    const text = status==="VERIFIED"
+      ? "Your payment has been verified successfully.\n\nBIB எண் பெற: போட்டி நாளன்று பணம் செலுத்திய screenshot-ஐக் காட்டி BIB Number வாங்கிக் கொள்ளவும்.\nஉங்கள் கட்டணம் சரிபார்க்கப்பட்ட பின்னரே BIB வழங்கப்படும்."
+      : "Your payment could not be verified. Please contact the event organisers with your registration number.";
+    MailApp.sendEmail({to:email,subject:"FIRE EAGLES MARATHON – Payment "+status,body:"Hello "+name+",\n\nRegistration number: "+reg+"\n"+text+"\n\nFIRE EAGLES TAEKWONDO CLUB",name:"FIRE EAGLES TAEKWONDO CLUB"});
   } catch(e) { console.error("Status email failed: "+e); }
 }
 function adminUpdatePayment_(reg,status) {
@@ -308,6 +416,7 @@ function adminUpdatePayment_(reg,status) {
     if(index<0) throw new Error("Registration not found.");
     const row=index+2;
     applyStatus_(ss,sh,row,status);
+    syncCategorySheets_();
     notifyStatus_(sh,row,status);
     return {registrationNumber:reg,status:status,bibNumber:sh.getRange(row,22).getValue()};
   } finally {lock.releaseLock();}
@@ -326,21 +435,10 @@ function adminUpdateGroup_(utr,status) {
     const rows=[];utrs.forEach((u,i)=>{ if(u===utr && statuses[i]==="PENDING") rows.push(i+2); });
     if(!rows.length) throw new Error("No pending registrations found for this UTR.");
     rows.forEach(r=>applyStatus_(ss,sh,r,status));
+    syncCategorySheets_();
     rows.forEach(r=>notifyStatus_(sh,r,status));
     return {utr:utr,status:status,updated:rows.length};
   } finally {lock.releaseLock();}
-}
-function nextBib_(catSheet,cat) {
-  const last=catSheet.getLastRow();let max=cat.start-1;
-  if(last>=2) catSheet.getRange(2,4,last-1,1).getDisplayValues().flat().forEach(v=>{
-    const m=new RegExp("^"+cat.prefix+"(\\d+)$").exec(v);if(m)max=Math.max(max,Number(m[1]));
-  });
-  return cat.prefix+String(max+1);
-}
-function appendCategory_(catSheet,master,row,bib) {
-  const v=master.getRange(row,1,1,CFG.HEADERS.length).getValues()[0];
-  const serial=Math.max(0,catSheet.getLastRow()-1)+1;
-  catSheet.appendRow([serial,v[0],v[2],bib,v[3],v[6]]);
 }
 function buildReports_() {
   const ss=ss_(), master=ss.getSheetByName(CFG.MASTER);
